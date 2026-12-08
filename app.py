@@ -6,13 +6,23 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import streamlit as st
 
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-API_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_API_BASE_URL = os.environ.get(
+    "GEMINI_API_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/models",
+).rstrip("/")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_API_URL = os.environ.get(
+    "OPENAI_BASE_URL",
+    "https://api.openai.com/v1/chat/completions",
+)
 NLM_URL = "https://wsearch.nlm.nih.gov/ws/query"
 NLM_TOOL_NAME = "careguide_health_chatbot"
 
@@ -63,7 +73,10 @@ SOURCES = [
         "url": "https://www.cdc.gov/sleep/about/",
         "keywords": {"sleep", "insomnia", "tired", "bedtime", "wake", "caffeine", "rest", "sleepless", "sleeping", "night"},
         "passage": "Sleep needs vary with age. CDC recommends at least 7 hours for most adults aged 18–60, with different recommendations for other age groups. A regular sleep and wake time can help. Talk with a healthcare provider if you have ongoing sleep problems.",
-        "citations": [("CDC: About Sleep", "https://www.cdc.gov/sleep/about/"), ("MedlinePlus: Healthy Sleep", "https://medlineplus.gov/healthysleep.html")],
+        "citations": [
+            ("CDC: About Sleep", "https://www.cdc.gov/sleep/about/"),
+            ("MedlinePlus: Healthy Sleep", "https://medlineplus.gov/healthysleep.html"),
+        ],
     },
     {
         "title": "Managing stress (MedlinePlus)",
@@ -143,9 +156,11 @@ STOP_WORDS = {
 _NLM_LOCK = threading.Lock()
 _LAST_NLM_REQUEST = 0.0
 
+
 def normalize_words(text):
     words = re.findall(r"[a-z]+", text.lower())
     return [word for word in words if word not in STOP_WORDS and len(word) > 2]
+
 
 def retrieve_sources(question):
     query_words = set(normalize_words(question))
@@ -169,6 +184,7 @@ def retrieve_sources(question):
         return [overview] + related[:3]
     return [source for score, source in scored[:4] if score > 0]
 
+
 def build_medlineplus_query(question):
     # Send only a short set of topic keywords, never the conversation history.
     words = normalize_words(question)
@@ -182,6 +198,7 @@ def build_medlineplus_query(question):
     if not terms:
         return "healthy living"
     return " ".join(terms)
+
 
 @st.cache_data(ttl=43200, show_spinner=False)
 def search_medlineplus(topic_terms):
@@ -236,6 +253,7 @@ def search_medlineplus(topic_terms):
     except (HTTPError, URLError, TimeoutError, ET.ParseError, ValueError):
         return []
 
+
 def answer_question(question, history):
     if any(re.search(pattern, question, re.I) for pattern in EMERGENCY_PATTERNS):
         return EMERGENCY_REPLY, []
@@ -258,7 +276,7 @@ def answer_question(question, history):
             [],
         )
 
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = GEMINI_API_KEY or OPENAI_API_KEY
     if not api_key:
         answer = "\n\n".join(
             "**" + source["title"] + "**\n" + source["passage"]
@@ -271,32 +289,70 @@ def answer_question(question, history):
         citation_text = "; ".join(title + " (" + url + ")" for title, url in source["citations"])
         context_parts.append(source["title"] + " — " + citation_text + "\n" + source["passage"])
     context = "\n\n".join(context_parts)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT + "\n\nRetrieved source notes:\n" + context}]
-    messages.extend(history[-8:])
-    messages.append({"role": "user", "content": question})
-    payload = json.dumps({
-        "model": MODEL,
-        "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": 650,
-    }).encode("utf-8")
-    request = Request(
-        API_URL,
-        data=payload,
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-        method="POST",
-    )
+
     try:
+        if GEMINI_API_KEY:
+            contents = [
+                {
+                    "role": "model" if item["role"] == "assistant" else "user",
+                    "parts": [{"text": item["content"]}],
+                }
+                for item in history[-8:]
+            ]
+            contents.append({"role": "user", "parts": [{"text": question}]})
+            payload = json.dumps({
+                "systemInstruction": {
+                    "parts": [{
+                        "text": SYSTEM_PROMPT + "\n\nRetrieved source notes:\n" + context
+                    }]
+                },
+                "contents": contents,
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 650},
+            }).encode("utf-8")
+            request = Request(
+                GEMINI_API_BASE_URL + "/" + quote(GEMINI_MODEL, safe="") + ":generateContent",
+                data=payload,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                method="POST",
+            )
+        else:
+            messages = [{
+                "role": "system",
+                "content": SYSTEM_PROMPT + "\n\nRetrieved source notes:\n" + context,
+            }]
+            messages.extend(history[-8:])
+            messages.append({"role": "user", "content": question})
+            payload = json.dumps({
+                "model": OPENAI_MODEL,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 650,
+            }).encode("utf-8")
+            request = Request(
+                OPENAI_API_URL,
+                data=payload,
+                headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+                method="POST",
+            )
+
         with urlopen(request, timeout=45) as response:
             result = json.loads(response.read(1_000_000))
-        reply = result["choices"][0]["message"]["content"]
+
+        if GEMINI_API_KEY:
+            parts = result["candidates"][0]["content"]["parts"]
+            reply = "".join(part["text"] for part in parts if "text" in part)
+            if not reply:
+                raise ValueError("Gemini returned no text")
+        else:
+            reply = result["choices"][0]["message"]["content"]
         return reply, sources
-    except (HTTPError, URLError, TimeoutError, ValueError, KeyError, IndexError):
+    except (HTTPError, URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
         answer = "\n\n".join(
             "**" + source["title"] + "**\n" + source["passage"]
             for source in sources
         )
         return answer + "\n\nThe optional AI service was unavailable, so these source notes are shown directly.", sources
+
 
 def render_sources(sources):
     st.markdown("**Sources**")
@@ -306,6 +362,7 @@ def render_sources(sources):
             if url not in seen:
                 seen.add(url)
                 st.markdown(f"- [{title}]({url})")
+
 
 st.title("✚ CareGuide")
 st.caption("Health information, made clearer")
@@ -330,6 +387,9 @@ with st.sidebar:
 
 st.info("For education only. CareGuide cannot diagnose or replace professional medical care. Answers use a small curated library plus relevant MedlinePlus health-topic search results and can be incomplete.")
 st.caption("When a matching search is made, CareGuide sends a short set of topic keywords to MedlinePlus.gov, not your chat history. Avoid names or identifying details.")
+if GEMINI_API_KEY:
+    st.warning("Gemini is enabled: your question and recent chat context are sent to Google. On the free tier, Google may use prompts to improve its products. Do not enter identifying or sensitive personal health information.")
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
